@@ -1,9 +1,10 @@
 package chain
 
 import (
+	"bytes"
+	"crypto/sha256"
 	"os"
 	"path/filepath"
-	"time"
 
 	keyvalues "github.com/galaco/KeyValues"
 )
@@ -12,7 +13,7 @@ type GameInfoState struct {
 	Updated bool
 	KV      *keyvalues.KeyValue
 
-	modTime time.Time
+	hash [sha256.Size]byte
 }
 
 type ParseGameInfo struct {
@@ -33,24 +34,18 @@ func (g *ParseGameInfo) Handle(state *State) {
 	}
 
 	p := filepath.Join(state.InstallationPath, state.Dictionary["gameinfo_path"], "gameinfo.txt")
-	f, err := os.Open(p)
-	if err != nil {
-		g.clear(state)
-		return
-	}
-	defer f.Close()
-
-	s, err := f.Stat()
+	data, err := os.ReadFile(p)
 	if err != nil {
 		g.clear(state)
 		return
 	}
 
-	if !s.ModTime().After(state.GameInfo.modTime) {
+	hash := sha256.Sum256(data)
+	if state.GameInfo.KV != nil && hash == state.GameInfo.hash {
 		return
 	}
 
-	r := keyvalues.NewReader(f)
+	r := keyvalues.NewReader(bytes.NewReader(data))
 	kv, err := r.Read()
 	if err != nil {
 		g.clear(state)
@@ -58,7 +53,7 @@ func (g *ParseGameInfo) Handle(state *State) {
 	}
 
 	state.GameInfo.Updated = true
-	state.GameInfo.modTime = s.ModTime()
+	state.GameInfo.hash = hash
 	state.GameInfo.KV = &kv
 }
 
@@ -68,6 +63,6 @@ func (g *ParseGameInfo) SetNext(next Handler) {
 
 func (g *ParseGameInfo) clear(state *State) {
 	state.GameInfo.Updated = true
-	state.GameInfo.modTime = time.Time{}
+	state.GameInfo.hash = [sha256.Size]byte{}
 	state.GameInfo.KV = nil
 }

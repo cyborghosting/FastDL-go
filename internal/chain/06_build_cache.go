@@ -1,7 +1,6 @@
 package chain
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -76,7 +75,7 @@ func (c *cacheFs) procedure(open openFunc, name string) (afero.File, error) {
 	if !strings.HasSuffix(name, ".bz2") {
 		return nil, &os.PathError{Op: "open", Path: name, Err: syscall.ENOENT}
 	}
-	basename := strings.TrimSuffix(name, ".bz2")
+	basename := filepath.Clean(strings.TrimSuffix(name, ".bz2"))
 
 	rawFile, err := c.base.Open(basename)
 	if err != nil {
@@ -88,34 +87,30 @@ func (c *cacheFs) procedure(open openFunc, name string) (afero.File, error) {
 	if err != nil {
 		return nil, err
 	}
+	if !rawStat.Mode().IsRegular() {
+		return nil, &os.PathError{Op: "open", Path: name, Err: syscall.ENOENT}
+	}
 
-	compFile, err := open(c.layer, name)
-	if err != nil {
-		if !errors.Is(err, os.ErrNotExist) {
-			return nil, err
-		}
-	} else {
-		compStat, err := compFile.Stat()
-		if err != nil {
-			compFile.Close()
-			return nil, err
-		} else if !compStat.ModTime().Before(rawStat.ModTime()) {
-			return compFile, nil
-		} else {
-			compFile.Close()
-		}
+	fp := fileFingerprint(rawStat)
+	cacheName := basename + "." + fp + ".bz2"
+
+	compFile, err := open(c.layer, cacheName)
+	if err == nil {
+		return compFile, nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return nil, err
 	}
 
 	if rawStat.Size() > c.compressMaxSize {
 		return nil, &os.PathError{Op: "open", Path: name, Err: syscall.ENOENT}
 	}
 
-	err = c.cacheState.TryCompress(basename, rawFile, rawStat, c.layer)
-	if err != nil {
+	if err := c.cacheState.TryCompress(basename, fp, cacheName, rawFile, c.layer); err != nil {
 		return nil, err
 	}
 
-	return open(c.layer, name)
+	return open(c.layer, cacheName)
 }
 
 func (c *cacheFs) Create(name string) (afero.File, error) {
@@ -135,16 +130,15 @@ func (c *cacheFs) Open(name string) (afero.File, error) {
 	if err == nil {
 		return f, nil
 	}
+	if !errors.Is(err, os.ErrNotExist) || !strings.HasSuffix(name, ".bz2") {
+		return nil, err
+	}
 
 	open := func(fs afero.Fs, name string) (afero.File, error) {
 		return fs.Open(name)
 	}
 
-	if f, err := c.procedure(open, name); err == nil {
-		return f, nil
-	}
-
-	return f, err
+	return c.procedure(open, name)
 }
 
 func (c *cacheFs) OpenFile(name string, flag int, perm os.FileMode) (afero.File, error) {
@@ -156,16 +150,15 @@ func (c *cacheFs) OpenFile(name string, flag int, perm os.FileMode) (afero.File,
 	if err == nil {
 		return f, nil
 	}
+	if !errors.Is(err, os.ErrNotExist) || !strings.HasSuffix(name, ".bz2") {
+		return nil, err
+	}
 
 	open := func(fs afero.Fs, name string) (afero.File, error) {
 		return fs.OpenFile(name, flag, perm)
 	}
 
-	if f, err := c.procedure(open, name); err == nil {
-		return f, nil
-	}
-
-	return nil, err
+	return c.procedure(open, name)
 }
 
 func (c *cacheFs) Remove(name string) error {
@@ -185,17 +178,20 @@ func (c *cacheFs) Stat(name string) (os.FileInfo, error) {
 	if err == nil {
 		return s, nil
 	}
+	if !errors.Is(err, os.ErrNotExist) || !strings.HasSuffix(name, ".bz2") {
+		return nil, err
+	}
 
 	open := func(fs afero.Fs, name string) (afero.File, error) {
 		return fs.Open(name)
 	}
 
-	if f, err := c.procedure(open, name); err == nil {
-		defer f.Close()
-		return f.Stat()
+	f, err := c.procedure(open, name)
+	if err != nil {
+		return nil, err
 	}
-
-	return nil, err
+	defer f.Close()
+	return f.Stat()
 }
 
 func (c *cacheFs) Name() string {
@@ -214,114 +210,114 @@ func (c *cacheFs) Chtimes(name string, atime time.Time, mtime time.Time) error {
 	return syscall.EPERM
 }
 
-type compressState struct {
-	waiters int
-
-	mu   sync.Mutex
-	cond *sync.Cond
-
-	done bool
-	err  error
-
-	modTime time.Time
-
-	ctx    context.Context
-	cancel context.CancelFunc
-}
-
-func newCompressState() *compressState {
-	state := &compressState{}
-	state.cond = sync.NewCond(&state.mu)
-	return state
+type compressCall struct {
+	wg  sync.WaitGroup
+	err error
 }
 
 type CacheState struct {
-	registry sync.Map
+	mu       sync.Mutex
+	inFlight map[string]*compressCall
+	latest   map[string]string
 }
 
-func (c *CacheState) TryCompress(key string, f afero.File, s os.FileInfo, fs afero.Fs) error {
-	var state *compressState
-	for {
-		value, _ := c.registry.LoadOrStore(key, newCompressState())
-		state = value.(*compressState)
+func (c *CacheState) TryCompress(basename, fp, cacheName string, r afero.File, fs afero.Fs) error {
+	c.mu.Lock()
+	if c.inFlight == nil {
+		c.inFlight = make(map[string]*compressCall)
+	}
+	if c.latest == nil {
+		c.latest = make(map[string]string)
+	}
+	c.latest[basename] = fp
 
-		state.mu.Lock()
-		current, ok := c.registry.Load(key)
-		if ok && current == value {
-			state.waiters++
-			break
-		}
-		state.mu.Unlock()
+	if call, ok := c.inFlight[cacheName]; ok {
+		c.mu.Unlock()
+		call.wg.Wait()
+		return call.err
 	}
 
+	call := &compressCall{}
+	call.wg.Add(1)
+	c.inFlight[cacheName] = call
+	c.mu.Unlock()
+
+	var err error
 	defer func() {
-		state.waiters--
-		if state.waiters == 0 {
-			c.registry.Delete(key)
+		c.mu.Lock()
+		delete(c.inFlight, cacheName)
+		isLatest := c.latest[basename] == fp
+		c.mu.Unlock()
+
+		call.err = err
+		call.wg.Done()
+
+		if err == nil && isLatest {
+			cleanupStaleCache(fs, basename, cacheName)
 		}
-		state.mu.Unlock()
 	}()
 
-	modTime := s.ModTime()
-
-	switch {
-	case state.ctx != nil && state.modTime.Before(modTime):
-		state.cancel()
-		fallthrough
-	case state.ctx == nil:
-		ctx, cancel := context.WithCancel(context.Background())
-
-		state.done = false
-		state.err = nil
-		state.modTime = modTime
-		state.ctx = ctx
-		state.cancel = cancel
-
-		state.mu.Unlock()
-		tmp, err := compressFunction(ctx, key, f, s, fs)
-		state.mu.Lock()
-
-		if ctx.Err() != nil {
-			if err == nil {
-				fs.Remove(tmp)
-			}
-			for !state.done {
-				state.cond.Wait()
-			}
-			return state.err
-		}
-
-		if err == nil {
-			err = rename(fs, tmp, key+".bz2")
-			if err != nil {
-				fs.Remove(tmp)
-			}
-		}
-
-		state.done = true
-		state.err = err
-		state.cond.Broadcast()
+	tmp, compressErr := compressFunction(cacheName, r, fs)
+	if compressErr != nil {
+		err = compressErr
 		return err
 	}
 
-	for !state.done {
-		state.cond.Wait()
+	if renameErr := rename(fs, tmp, cacheName); renameErr != nil {
+		_ = fs.Remove(tmp)
+		err = renameErr
+		return err
 	}
-	return state.err
+
+	return nil
 }
 
-func compressFunction(ctx context.Context, key string, r afero.File, s os.FileInfo, fs afero.Fs) (name string, err error) {
-	if err := ctx.Err(); err != nil {
-		return "", err
-	}
+func cleanupStaleCache(fs afero.Fs, basename, keepCacheName string) {
+	dir := filepath.Dir(basename)
+	prefix := filepath.Base(basename) + "."
+	keep := filepath.Base(keepCacheName)
 
+	entries, err := afero.ReadDir(fs, dir)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || name == keep {
+			continue
+		}
+		if !isFingerprintCacheName(name, prefix) {
+			continue
+		}
+		_ = fs.Remove(filepath.Join(dir, name))
+	}
+}
+
+func isFingerprintCacheName(name, prefix string) bool {
+	if !strings.HasPrefix(name, prefix) || !strings.HasSuffix(name, ".bz2") {
+		return false
+	}
+	fp := name[len(prefix) : len(name)-len(".bz2")]
+	if len(fp) != fingerprintHexLen {
+		return false
+	}
+	for i := 0; i < len(fp); i++ {
+		ch := fp[i]
+		if !((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+func compressFunction(cacheName string, r afero.File, fs afero.Fs) (name string, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			err = fmt.Errorf("compression panic: %v", r)
 		}
 	}()
 
-	err = fs.MkdirAll(filepath.Dir(key), 0755)
+	err = fs.MkdirAll(filepath.Dir(cacheName), 0755)
 	if err != nil {
 		return
 	}
@@ -332,19 +328,13 @@ func compressFunction(ctx context.Context, key string, r afero.File, s os.FileIn
 	}
 	name = w.Name()
 
-	err = compressStream(ctx, w, r)
+	err = compressStream(w, r)
 	if err != nil {
 		w.Close()
 		fs.Remove(name)
 		return
 	}
 	w.Close()
-
-	err = fs.Chtimes(name, time.Now(), s.ModTime())
-	if err != nil {
-		fs.Remove(name)
-		return
-	}
 
 	err = fs.Chmod(name, 0644)
 	if err != nil {
@@ -355,36 +345,15 @@ func compressFunction(ctx context.Context, key string, r afero.File, s os.FileIn
 	return
 }
 
-type contextReader struct {
-	ctx context.Context
-	r   io.Reader
-}
-
-func (c *contextReader) Read(p []byte) (n int, err error) {
-	select {
-	case <-c.ctx.Done():
-		return 0, c.ctx.Err()
-	default:
-		return c.r.Read(p)
-	}
-}
-
-func compressStream(ctx context.Context, w io.Writer, r io.Reader) error {
+func compressStream(w io.Writer, r io.Reader) error {
 	b, err := bzip2.NewWriter(w, &bzip2.WriterConfig{Level: bzip2.BestCompression})
 	if err != nil {
 		return err
 	}
-	_, err = io.Copy(b, &contextReader{ctx: ctx, r: r})
-	if err != nil {
+	if _, err = io.Copy(b, r); err != nil {
 		return err
 	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if err := b.Close(); err != nil {
-		return err
-	}
-	return nil
+	return b.Close()
 }
 
 func rename(fs afero.Fs, oldname string, newname string) error {

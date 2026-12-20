@@ -5,16 +5,14 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
-	"time"
 
 	"github.com/cyborghosting/fastdl/utils"
 )
 
 type Resolution struct {
 	Locations []string
-
-	modTime time.Time
 }
 
 type ResolvedSearchPathState struct {
@@ -54,22 +52,8 @@ func (c *ResolveSearchPath) Handle(state *State) {
 	}
 
 	for i := 0; i < len(resolutions); i++ {
-		lhs, rhs := resolutions[i], state.ResolvedSearchPath.Resolutions[i]
-		if lhs.modTime != rhs.modTime {
+		if !slices.Equal(resolutions[i].Locations, state.ResolvedSearchPath.Resolutions[i].Locations) {
 			state.ResolvedSearchPath.Updated = true
-			break
-		}
-		if len(lhs.Locations) != len(rhs.Locations) {
-			state.ResolvedSearchPath.Updated = true
-			break
-		}
-		for j := 0; j < len(lhs.Locations); j++ {
-			if lhs.Locations[j] != rhs.Locations[j] {
-				state.ResolvedSearchPath.Updated = true
-				break
-			}
-		}
-		if state.ResolvedSearchPath.Updated {
 			break
 		}
 	}
@@ -102,12 +86,6 @@ func (c *ResolveSearchPath) collectLocations(loc string) Resolution {
 		}
 	}
 
-	s, err := os.Stat(dir)
-	if err != nil || !s.Mode().IsDir() {
-		return Resolution{}
-	}
-	modificationTime := s.ModTime()
-
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return Resolution{}
@@ -121,16 +99,24 @@ func (c *ResolveSearchPath) collectLocations(loc string) Resolution {
 
 	locations := make([]string, 0, len(entries))
 	for _, entry := range entries {
-		if !entry.IsDir() {
+		name := entry.Name()
+		if !re.MatchString(name) {
 			continue
 		}
-		if re.MatchString(entry.Name()) {
-			locations = append(locations, filepath.Join(dir, entry.Name()))
+		path := filepath.Join(dir, name)
+		if !entry.IsDir() {
+			if entry.Type()&os.ModeSymlink == 0 {
+				continue
+			}
+			s, err := os.Stat(path)
+			if err != nil || !s.Mode().IsDir() {
+				continue
+			}
 		}
+		locations = append(locations, path)
 	}
 
 	return Resolution{
-		modTime:   modificationTime,
 		Locations: locations,
 	}
 }
