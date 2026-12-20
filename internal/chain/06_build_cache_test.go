@@ -30,21 +30,6 @@ func readBzip2(t *testing.T, fs afero.Fs, name string) string {
 	return string(data)
 }
 
-func countCacheFiles(t *testing.T, dir, prefix string) []string {
-	t.Helper()
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		t.Fatalf("readdir %s: %v", dir, err)
-	}
-	var matches []string
-	for _, e := range entries {
-		if strings.HasPrefix(e.Name(), prefix) && strings.HasSuffix(e.Name(), ".bz2") {
-			matches = append(matches, e.Name())
-		}
-	}
-	return matches
-}
-
 func TestBuildCacheFs_EmptyCachePathPassesThrough(t *testing.T) {
 	base := afero.NewReadOnlyFs(afero.NewMemMapFs())
 	state := &State{
@@ -60,7 +45,7 @@ func TestBuildCacheFs_EmptyCachePathPassesThrough(t *testing.T) {
 	}
 }
 
-func TestCacheFs_BasicPrecompressedAndLimits(t *testing.T) {
+func TestCacheFs_PrecompressedPriorityAndCacheFallback(t *testing.T) {
 	root := t.TempDir()
 	gameDir := filepath.Join(root, "game")
 	cacheDir := filepath.Join(root, "cache")
@@ -69,15 +54,27 @@ func TestCacheFs_BasicPrecompressedAndLimits(t *testing.T) {
 		t.Fatalf("mkdir: %v", err)
 	}
 
+	// 1. Raw only (within CompressMaxSize) -> cache fallback compresses on demand
 	if err := os.WriteFile(filepath.Join(mapsDir, "small.bsp"), []byte("hello bsp content"), 0644); err != nil {
 		t.Fatalf("write small: %v", err)
 	}
+	// 2. Both raw and user-supplied .bz2 -> user .bz2 takes priority
+	if err := os.WriteFile(filepath.Join(mapsDir, "both.bsp"), []byte("raw-content"), 0644); err != nil {
+		t.Fatalf("write both.bsp: %v", err)
+	}
+	bothPreBz2 := filepath.Join(mapsDir, "both.bsp.bz2")
+	if err := os.WriteFile(bothPreBz2, []byte("user-precompressed"), 0644); err != nil {
+		t.Fatalf("write both.bsp.bz2: %v", err)
+	}
+	// 3. Oversized raw only (> CompressMaxSize) -> ErrNotExist
 	if err := os.WriteFile(filepath.Join(mapsDir, "big.bsp"), []byte(strings.Repeat("x", 1024)), 0644); err != nil {
 		t.Fatalf("write big: %v", err)
 	}
-	if err := os.WriteFile(filepath.Join(mapsDir, "pre.bsp.bz2"), []byte("precompressed-raw"), 0644); err != nil {
-		t.Fatalf("write pre: %v", err)
+	// 4. Only .bz2 (no raw) -> serve base .bz2 directly
+	if err := os.WriteFile(filepath.Join(mapsDir, "only_bz2.bsp.bz2"), []byte("precompressed-only"), 0644); err != nil {
+		t.Fatalf("write only_bz2: %v", err)
 	}
+	// 5. Directory with .bz2 request -> ErrNotExist
 	if err := os.MkdirAll(filepath.Join(mapsDir, "subdir"), 0755); err != nil {
 		t.Fatalf("mkdir subdir: %v", err)
 	}
@@ -95,26 +92,32 @@ func TestCacheFs_BasicPrecompressedAndLimits(t *testing.T) {
 	h.Handle(state)
 	fs := state.CacheFs.Fs
 
-	// On-demand compression works and serves valid bzip2.
+	// Raw only -> on-demand compression
 	if got := readBzip2(t, fs, "/maps/small.bsp.bz2"); got != "hello bsp content" {
-		t.Fatalf("got %q, want hello bsp content", got)
+		t.Fatalf("small.bsp.bz2: got %q, want hello bsp content", got)
 	}
-
-	// Stat works on cached .bz2.
-	st, err := fs.Stat("/maps/small.bsp.bz2")
-	if err != nil || !st.Mode().IsRegular() || st.Size() == 0 {
+	if st, err := fs.Stat("/maps/small.bsp.bz2"); err != nil || !st.Mode().IsRegular() || st.Size() == 0 {
 		t.Fatalf("stat small.bsp.bz2: got (%v, %v)", st, err)
 	}
 
-	// Pre-existing .bz2 in base is served directly without recompressing.
-	gotPre, err := afero.ReadFile(fs, "/maps/pre.bsp.bz2")
-	if err != nil || string(gotPre) != "precompressed-raw" {
-		t.Fatalf("pre.bsp.bz2: got (%q, %v)", gotPre, err)
+	// Both raw and user .bz2 -> user .bz2 served directly (Open and Stat)
+	gotBoth, err := afero.ReadFile(fs, "/maps/both.bsp.bz2")
+	if err != nil || string(gotBoth) != "user-precompressed" {
+		t.Fatalf("both.bsp.bz2: got (%q, %v), want user-precompressed", gotBoth, err)
+	}
+	if st, err := fs.Stat("/maps/both.bsp.bz2"); err != nil || st.Size() != int64(len("user-precompressed")) {
+		t.Fatalf("stat both.bsp.bz2: got (%v, %v)", st, err)
 	}
 
-	// Oversized file is not compressed.
+	// Oversized raw without base .bz2 -> ErrNotExist
 	if _, err := fs.Open("/maps/big.bsp.bz2"); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("expected ErrNotExist for oversized file, got %v", err)
+		t.Fatalf("expected ErrNotExist for oversized file without base .bz2, got %v", err)
+	}
+
+	// Only .bz2 in base (no raw) -> serve base .bz2 directly
+	gotOnly, err := afero.ReadFile(fs, "/maps/only_bz2.bsp.bz2")
+	if err != nil || string(gotOnly) != "precompressed-only" {
+		t.Fatalf("only_bz2.bsp.bz2: got (%q, %v), want precompressed-only", gotOnly, err)
 	}
 
 	// Directory with .bz2 suffix is rejected.
@@ -166,7 +169,7 @@ func TestCacheFs_SymlinkRollbackAndSameMtimeInvalidation(t *testing.T) {
 		t.Fatalf("chtimes v2: %v", err)
 	}
 
-	// Exact same mtime AND exact same byte length as v2Older, different inode!
+	// Exact same mtime AND exact same byte length as v2Older, different inode.
 	if err := os.WriteFile(v3SameMtimeAndSize, []byte("version-3-data"), 0644); err != nil {
 		t.Fatalf("write v3: %v", err)
 	}
@@ -196,7 +199,7 @@ func TestCacheFs_SymlinkRollbackAndSameMtimeInvalidation(t *testing.T) {
 		t.Fatalf("v1: got %q", got)
 	}
 
-	// Repoint symlink to older-mtime file -> cache must invalidate and clean up v1 cache.
+	// Repoint symlink to older-mtime file -> cache must serve new version.
 	if err := os.Remove(link); err != nil {
 		t.Fatalf("remove link: %v", err)
 	}
@@ -207,7 +210,7 @@ func TestCacheFs_SymlinkRollbackAndSameMtimeInvalidation(t *testing.T) {
 		t.Fatalf("v2Older: got %q, want version-2-data", got)
 	}
 
-	// Repoint symlink to same-mtime, same-size file -> different inode invalidates cache.
+	// Repoint symlink to same-mtime, same-size file -> different inode produces distinct cache key.
 	if err := os.Remove(link); err != nil {
 		t.Fatalf("remove link: %v", err)
 	}
@@ -217,11 +220,46 @@ func TestCacheFs_SymlinkRollbackAndSameMtimeInvalidation(t *testing.T) {
 	if got := readBzip2(t, fs, "/maps/de_dust2.bsp.bz2"); got != "version-3-data" {
 		t.Fatalf("v3SameMtimeAndSize: got %q, want version-3-data", got)
 	}
+}
 
-	// Only 1 cache file should remain (stale v1 and v2 cleaned up).
-	cacheFiles := countCacheFiles(t, filepath.Join(cacheDir, "maps"), "de_dust2.bsp.")
-	if len(cacheFiles) != 1 {
-		t.Fatalf("expected 1 cache file after cleanup, got %v", cacheFiles)
+func TestCacheFs_PreExistingBz2InCacheDirPreserved(t *testing.T) {
+	root := t.TempDir()
+	gameDir := filepath.Join(root, "game")
+	cacheDir := filepath.Join(root, "cache")
+	modelsDir := filepath.Join(gameDir, "models")
+	cacheModelsDir := filepath.Join(cacheDir, "models")
+
+	for _, d := range []string{modelsDir, cacheModelsDir} {
+		if err := os.MkdirAll(d, 0755); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+
+	if err := os.WriteFile(filepath.Join(modelsDir, "demo.mdl"), []byte("new-demo-mdl"), 0644); err != nil {
+		t.Fatalf("write demo.mdl: %v", err)
+	}
+	existingBz2 := filepath.Join(cacheModelsDir, "demo.mdl.bz2")
+	if err := os.WriteFile(existingBz2, []byte("pre-existing"), 0644); err != nil {
+		t.Fatalf("write existing bz2: %v", err)
+	}
+
+	state := &State{
+		CachePath:       cacheDir,
+		CompressMaxSize: 1024 * 1024,
+		OverlayFs: OverlayFsState{
+			Updated: true,
+			Fs:      afero.NewReadOnlyFs(afero.NewBasePathFs(afero.NewOsFs(), gameDir)),
+		},
+	}
+
+	h := &BuildCacheFs{}
+	h.Handle(state)
+
+	if got := readBzip2(t, state.CacheFs.Fs, "/models/demo.mdl.bz2"); got != "new-demo-mdl" {
+		t.Fatalf("got %q, want new-demo-mdl", got)
+	}
+	if _, err := os.Stat(existingBz2); err != nil {
+		t.Fatalf("expected pre-existing demo.mdl.bz2 in cache dir to remain untouched, err=%v", err)
 	}
 }
 

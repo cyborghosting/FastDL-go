@@ -106,7 +106,7 @@ func (c *cacheFs) procedure(open openFunc, name string) (afero.File, error) {
 		return nil, &os.PathError{Op: "open", Path: name, Err: syscall.ENOENT}
 	}
 
-	if err := c.cacheState.TryCompress(basename, fp, cacheName, rawFile, c.layer); err != nil {
+	if err := c.cacheState.TryCompress(cacheName, rawFile, c.layer); err != nil {
 		return nil, err
 	}
 
@@ -218,18 +218,13 @@ type compressCall struct {
 type CacheState struct {
 	mu       sync.Mutex
 	inFlight map[string]*compressCall
-	latest   map[string]string
 }
 
-func (c *CacheState) TryCompress(basename, fp, cacheName string, r afero.File, fs afero.Fs) error {
+func (c *CacheState) TryCompress(cacheName string, r afero.File, fs afero.Fs) error {
 	c.mu.Lock()
 	if c.inFlight == nil {
 		c.inFlight = make(map[string]*compressCall)
 	}
-	if c.latest == nil {
-		c.latest = make(map[string]string)
-	}
-	c.latest[basename] = fp
 
 	if call, ok := c.inFlight[cacheName]; ok {
 		c.mu.Unlock()
@@ -246,15 +241,10 @@ func (c *CacheState) TryCompress(basename, fp, cacheName string, r afero.File, f
 	defer func() {
 		c.mu.Lock()
 		delete(c.inFlight, cacheName)
-		isLatest := c.latest[basename] == fp
 		c.mu.Unlock()
 
 		call.err = err
 		call.wg.Done()
-
-		if err == nil && isLatest {
-			cleanupStaleCache(fs, basename, cacheName)
-		}
 	}()
 
 	tmp, compressErr := compressFunction(cacheName, r, fs)
@@ -270,44 +260,6 @@ func (c *CacheState) TryCompress(basename, fp, cacheName string, r afero.File, f
 	}
 
 	return nil
-}
-
-func cleanupStaleCache(fs afero.Fs, basename, keepCacheName string) {
-	dir := filepath.Dir(basename)
-	prefix := filepath.Base(basename) + "."
-	keep := filepath.Base(keepCacheName)
-
-	entries, err := afero.ReadDir(fs, dir)
-	if err != nil {
-		return
-	}
-	for _, entry := range entries {
-		name := entry.Name()
-		if entry.IsDir() || name == keep {
-			continue
-		}
-		if !isFingerprintCacheName(name, prefix) {
-			continue
-		}
-		_ = fs.Remove(filepath.Join(dir, name))
-	}
-}
-
-func isFingerprintCacheName(name, prefix string) bool {
-	if !strings.HasPrefix(name, prefix) || !strings.HasSuffix(name, ".bz2") {
-		return false
-	}
-	fp := name[len(prefix) : len(name)-len(".bz2")]
-	if len(fp) != fingerprintHexLen {
-		return false
-	}
-	for i := 0; i < len(fp); i++ {
-		ch := fp[i]
-		if !((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f')) {
-			return false
-		}
-	}
-	return true
 }
 
 func compressFunction(cacheName string, r afero.File, fs afero.Fs) (name string, err error) {
